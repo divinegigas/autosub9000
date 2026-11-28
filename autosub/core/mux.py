@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -65,24 +66,40 @@ def embed(info: MediaInfo, tracks: list[EmbedTrack], out_path: Path, *,
         raise AutoSubError("Can't write to the output folder.",
                            f"{out_path.parent} is read-only. Choose another output folder.")
 
+    try:
+        need = info.path.stat().st_size * 1.05
+        free = shutil.disk_usage(out_path.parent).free
+        if burn is None and free < need:
+            raise AutoSubError("Not enough disk space for the new video.",
+                               f"It needs about {need / 1e9:.1f} GB in {out_path.parent}; "
+                               f"only {free / 1e9:.1f} GB is free.")
+    except OSError:
+        pass
+
     tmp_out = out_path.with_name(f".{out_path.stem}.partial{out_path.suffix}")
     cmd = [binaries.find("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
            "-i", str(src)]
     for t in tracks:
         cmd += ["-f", "srt", "-sub_charenc", "UTF-8", "-i", str(t.srt_path)]
 
-    existing_subs = 0
-    if fmt == "mkv":
-        cmd += ["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?"]
-        existing_subs = len(info.subtitle_streams)
-    elif fmt == "mp4":
-        cmd += ["-map", "0:v?", "-map", "0:a?"]
-    else:
+    if fmt not in ("mkv", "mp4", "mov"):
         raise AutoSubError(f"Unknown output format: {fmt}")
-    if burn is not None:
-        # Filters only work on a single video stream: keep the main one only.
-        idx = cmd.index("0:v?")
-        cmd[idx] = "0:v:0"
+    # Keep the file's existing subtitle tracks (when the container can hold
+    # them), except earlier AutoSub tracks we are about to replace.
+    new_titles = {t.track.title for t in tracks}
+    keep_subs = []
+    for st_ in info.subtitle_streams:
+        tags = {k.lower(): v for k, v in (st_.get("tags") or {}).items()}
+        if (tags.get("title") or tags.get("handler_name")) in new_titles:
+            continue
+        if fmt == "mkv" or st_.get("codec_name") == "mov_text":
+            keep_subs.append(st_)
+    existing_subs = len(keep_subs)
+    cmd += ["-map", "0:v?" if burn is None else "0:v:0", "-map", "0:a?"]
+    for st_ in keep_subs:
+        cmd += ["-map", f"0:{st_['index']}"]
+    if fmt == "mkv":
+        cmd += ["-map", "0:t?"]
     for i in range(len(tracks)):
         cmd += ["-map", f"{i + 1}:0"]
 
@@ -102,7 +119,9 @@ def embed(info: MediaInfo, tracks: list[EmbedTrack], out_path: Path, *,
         for i in range(len(tracks)):
             cmd += [f"-c:s:{existing_subs + i}", "srt"]
     else:
-        cmd += ["-c:s", "mov_text", "-movflags", "+faststart"]
+        cmd += ["-c:s", "mov_text"]
+        if fmt == "mp4":
+            cmd += ["-movflags", "+faststart"]
 
     default_idx = next((i for i, t in enumerate(tracks) if t.track.language == "en"), 0)
     for k in range(existing_subs):
@@ -112,10 +131,10 @@ def embed(info: MediaInfo, tracks: list[EmbedTrack], out_path: Path, *,
         cmd += [f"-metadata:s:s:{s}", f"language={iso639_2(t.track.language)}",
                 f"-metadata:s:s:{s}", f"title={t.track.title}",
                 f"-disposition:s:{s}", "default" if i == default_idx else "0"]
-        if fmt == "mp4":  # MP4 players read the track name from the handler
+        if fmt in ("mp4", "mov"):  # MP4 players read the track name from the handler
             cmd += [f"-metadata:s:s:{s}", f"handler_name={t.track.title}"]
 
-    cmd += ["-progress", "pipe:1", "-nostats", "-f", "matroska" if fmt == "mkv" else "mp4",
+    cmd += ["-progress", "pipe:1", "-nostats", "-f", {"mkv": "matroska", "mp4": "mp4", "mov": "mov"}[fmt],
             str(tmp_out)]
 
     def on_out(line: str):
@@ -131,7 +150,7 @@ def embed(info: MediaInfo, tracks: list[EmbedTrack], out_path: Path, *,
     if code != 0:
         tmp_out.unlink(missing_ok=True)
         tail = "\n".join(err[-20:])
-        if fmt == "mp4" and ("codec not currently supported" in tail.lower()
+        if fmt in ("mp4", "mov") and ("codec not currently supported" in tail.lower()
                              or "could not find tag for codec" in tail.lower()):
             raise AutoSubError("This video's audio or video codec can't go into an MP4 file.",
                                "Choose MKV as the output format – it accepts everything.", tail)
@@ -145,12 +164,13 @@ def embed(info: MediaInfo, tracks: list[EmbedTrack], out_path: Path, *,
 
 
 def save_sidecar_srts(tracks: list[SubtitleTrack], video_out: Path, out_dir: Path | None = None) -> list[Path]:
-    """Save tracks as <video>.<lang>.srt next to the output video."""
+    """Save tracks as <video>.<lang>.srt next to the output video – the naming
+    Kodi, Jellyfin and Plex pick up automatically."""
     video_out = Path(video_out)
     out_dir = Path(out_dir) if out_dir else video_out.parent
     paths = []
     for t in tracks:
-        p = out_dir / f"{video_out.stem}.{t.language}{'.translated' if t.translated and t.language == 'en' and len(tracks) > 1 else ''}.srt"
+        p = out_dir / f"{video_out.stem}.{t.language}.srt"
         write_srt(t.segments, p)
         paths.append(p)
     return paths

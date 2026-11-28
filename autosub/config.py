@@ -41,6 +41,9 @@ class Settings:
     translate_model: str = "large-v3"
     output_format: str = "mkv"  # mkv | mp4
     output_dir: str = ""  # empty = next to the source file
+    replace_original: bool = False
+    trash_original: bool = True
+    confirm_replace: bool = True
     save_srt: bool = False
     burn_in: bool = False
     review: bool = False  # open the subtitle editor before embedding

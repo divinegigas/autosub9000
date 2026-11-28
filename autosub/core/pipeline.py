@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import time
@@ -17,6 +18,7 @@ from .languages import name_of
 from .media import MediaInfo, extract_audio, probe
 from .mux import EmbedTrack, bundled_fonts_dir, embed, output_path_for, save_sidecar_srts
 from .process import CancelToken
+from .replace import replace_plan, swap_in, temp_path_for, verify
 from .errors import Cancelled
 from .subtitles import Segment, SubtitleTrack, clean, collapse_loops, find_loops, format_ts, write_srt
 from .transcribe import WhisperOptions, run_whisper
@@ -48,6 +50,8 @@ class JobOptions:
     device: str = "auto"
     audio_track: int = 0
     srt_only: bool = False  # skip embedding (CLI --srt-only)
+    replace_original: bool = False  # put the result where the original was, same name
+    trash_original: bool = True     # ...and move the original to the Trash (else delete)
 
 
 @dataclass
@@ -178,6 +182,33 @@ class Pipeline:
         res.segments = self._repair_loops(wav, opts, res.segments, res.language, work)
         return res
 
+    def _replace(self, info: MediaInfo, new: Path, final: Path, n_subs: int, burned: bool,
+                 warnings: list[str]) -> Path:
+        o = self.o
+        try:
+            self.cancel.check()
+            verify(info, new, n_subs, burned, log=self.r.log)
+            self.cancel.check()
+            out, note = swap_in(o.input, new, final, use_trash=o.trash_original, log=self.r.log)
+            self.r.log(f"replaced {o.input.name}: {note}")
+            if final != o.input:
+                msg = f"{o.input.name} was converted to {final.name} (that format can't hold soft subtitles)."
+                warnings.append(msg)
+                self.r.warning(msg)
+            return out
+        except Cancelled:
+            new.unlink(missing_ok=True)
+            raise
+        except AutoSubError as e:
+            keep = output_path_for(o.input, None, final.suffix.lstrip("."))
+            if new.exists():
+                os.replace(new, keep)
+            msg = f"{e.message} New file saved as {keep.name}; the original wasn't changed."
+            self.r.log(f"!! {msg} {e.details}")
+            warnings.append(msg)
+            self.r.warning(msg)
+            return keep
+
     def _repair_loops(self, wav: Path, opts: WhisperOptions, segments: list[Segment],
                       language: str, work: Path) -> list[Segment]:
         """Safety net for Whisper repetition loops: re-transcribe each looping
@@ -283,13 +314,20 @@ class Pipeline:
                 p = work / f"track{i}.{t.language}.srt"
                 write_srt(t.segments, p)
                 embeds.append(EmbedTrack(t, p))
-            target = o.output_path or output_path_for(o.input, o.output_dir, o.output_format)
             burn = None
             if o.burn_in:
                 burn = next((e for e in embeds if e.track.language == "en"), embeds[0])
-            out_path = embed(info, embeds, target, fmt=o.output_format, burn=burn,
+            if o.replace_original:
+                fmt, final = replace_plan(o.input)
+                target = temp_path_for(final)
+            else:
+                fmt, final = o.output_format, None
+                target = o.output_path or output_path_for(o.input, o.output_dir, o.output_format)
+            out_path = embed(info, embeds, target, fmt=fmt, burn=burn,
                              fonts_dir=bundled_fonts_dir(), cancel=self.cancel,
                              progress=self._prog, log=self.r.log)
+            if final is not None:
+                out_path = self._replace(info, out_path, final, len(embeds), burn is not None, warnings)
             self.r.log(f"wrote {out_path}")
 
         if o.save_srt or o.srt_only:

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0
+- **Replace the original files** option for media libraries. Same name and folder, so
+  `.nfo` files and artwork keep matching. The new file is checked before the original is
+  touched, originals go to the Trash, and each file keeps its format (AVI/WebM become
+  MKV). The file date is preserved, and re-runs replace earlier AutoSub tracks instead
+  of duplicating them.
+- Existing text subtitle tracks are now kept in MP4/MOV files.
+- Sidecar subtitles are named `<name>.<lang>.srt` so Kodi, Jellyfin and Plex find them.
+- Checks for free disk space before writing the new video.
+
 ## 1.1.0
 - **Check for updates** in the new ⋯ options menu (also `--check-update` / `--update`).
   It only goes online when you click it. Updates are verified by SHA-256 and replace the

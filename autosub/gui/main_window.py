@@ -291,7 +291,27 @@ class MainWindow(QMainWindow):
         self.out_reset.clicked.connect(lambda: self._set_out(""))
         frow.addWidget(self.out_btn, 1)
         frow.addWidget(self.out_reset)
-        v.addLayout(frow)
+        self.out_row = QWidget()
+        self.out_row.setLayout(frow)
+        frow.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.out_row)
+        self.replace = QCheckBox("Replace the original files")
+        self.replace.setToolTip("Same name and folder as the original, so .nfo files, artwork and "
+                                "Kodi/Jellyfin/Plex entries stay matched.")
+        v.addWidget(self.replace)
+        self.rep_box = QWidget()
+        rb = QVBoxLayout(self.rep_box)
+        rb.setContentsMargins(28, 0, 0, 0)
+        rb.setSpacing(4)
+        self.rep_note = label("Same name and folder – .nfo files and artwork keep matching. Each file "
+                              "keeps its format (AVI/WebM become MKV). The new file is checked "
+                              "before the original is touched.", "faint", wrap=True)
+        rb.addWidget(self.rep_note)
+        self.trash = QCheckBox("Move originals to the Trash (recommended)")
+        rb.addWidget(self.trash)
+        self.trash_warn = label("⚠  Originals will be permanently deleted.", "warning")
+        rb.addWidget(self.trash_warn)
+        v.addWidget(self.rep_box)
         v.addSpacing(4)
 
         v.addWidget(section("Extras"))
@@ -320,7 +340,7 @@ class MainWindow(QMainWindow):
 
         for w in (self.lang, self.model, self.tr_model):
             w.currentIndexChanged.connect(self._changed)
-        for w in (self.translate, self.keep, self.save_srt, self.burn, self.review):
+        for w in (self.translate, self.keep, self.save_srt, self.burn, self.review, self.replace, self.trash):
             w.toggled.connect(self._changed)
         self.fmt.changed.connect(self._changed)
         self.device.changed.connect(self._changed)
@@ -422,6 +442,8 @@ class MainWindow(QMainWindow):
         self.keep.setChecked(s.keep_original)
         self.fmt.setValue(s.output_format)
         self.save_srt.setChecked(s.save_srt)
+        self.replace.setChecked(s.replace_original)
+        self.trash.setChecked(s.trash_original)
         self.burn.setChecked(s.burn_in)
         self.review.setChecked(s.review)
         self.device.setValue(s.device)
@@ -439,6 +461,8 @@ class MainWindow(QMainWindow):
         s.keep_original = self.keep.isChecked()
         s.output_format = self.fmt.value()
         s.save_srt = self.save_srt.isChecked()
+        s.replace_original = self.replace.isChecked()
+        s.trash_original = self.trash.isChecked()
         s.burn_in = self.burn.isChecked()
         s.review = self.review.isChecked()
         s.device = self.device.value()
@@ -489,8 +513,15 @@ class MainWindow(QMainWindow):
         self.tr_warn.setText(f"⚠  {warn}" if warn else "")
         self.tr_warn.setVisible(bool(warn))
 
-        self.fmt_note.setText("SRT tracks · plays everywhere" if self.fmt.value() == "mkv"
-                              else "mov_text tracks · Apple/TV friendly")
+        rep = self.replace.isChecked()
+        self.rep_box.setVisible(rep)
+        self.trash_warn.setVisible(rep and not self.trash.isChecked())
+        self.fmt.setVisible(not rep)
+        self.out_row.setVisible(not rep)
+        self.fmt_note.setVisible(not rep)
+        if not rep:
+            self.fmt_note.setText("SRT tracks · plays everywhere" if self.fmt.value() == "mkv"
+                                  else "mov_text tracks · Apple/TV friendly")
 
         n_wait = sum(1 for i in range(len(self.queue)) if self.status.get(i, "waiting") == "waiting")
         problems = []
@@ -514,6 +545,7 @@ class MainWindow(QMainWindow):
                                  f"{n_wait} video{'s' if n_wait != 1 else ''} ready")
         for w in (self.lang, self.tr_model, self.translate, self.keep, self.fmt, self.out_btn,
                   self.out_reset, self.save_srt, self.burn, self.review, self.device,
+                  self.replace, self.trash,
                   self.q_remove, self.q_clear, self.models_btn, self.menu_btn):
             w.setEnabled(not running)
 
@@ -558,7 +590,9 @@ class MainWindow(QMainWindow):
             st = self.status.get(i, "waiting")
             text = f"{STATUS_ICON[st]}   {path.name}"
             if st == "done" and i in self.outputs:
-                text += f"   →  {self.outputs[i].name}"
+                out = self.outputs[i]
+                text += ("   →  replaced" if out.parent == path.parent and out.stem == path.stem
+                         else f"   →  {out.name}")
             it = QListWidgetItem(text)
             it.setData(Qt.ItemDataRole.UserRole, i)
             it.setForeground(QColor(colors[st]) if st != "waiting" else QColor(p.text))
@@ -602,13 +636,16 @@ class MainWindow(QMainWindow):
                           keep_original=s.keep_original, transcribe_model=s.transcribe_model,
                           translate_model=s.translate_model, output_format=s.output_format,
                           output_dir=Path(s.output_dir) if s.output_dir else None,
-                          save_srt=s.save_srt, burn_in=s.burn_in, device=s.device)
+                          save_srt=s.save_srt, burn_in=s.burn_in, device=s.device,
+                          replace_original=s.replace_original, trash_original=s.trash_original)
 
     def start(self):
         if self.worker and self.worker.isRunning():
             return
         pending = [i for i in range(len(self.queue)) if self.status.get(i) == "waiting"]
         if not pending:
+            return
+        if self.s.replace_original and not self._confirm_replace(len(pending)):
             return
         self._index_map = pending
         files = [self.queue[i] for i in pending]
@@ -637,6 +674,33 @@ class MainWindow(QMainWindow):
         w.start()
         self._timer.start()
         self._update_controls()
+
+    def _confirm_replace(self, n: int) -> bool:
+        if not self.s.confirm_replace and self.s.trash_original:
+            return True
+        where = ("moved to the Trash" if self.s.trash_original
+                 else "<b>permanently deleted</b>")
+        box = QMessageBox(self)
+        box.setWindowTitle("Replace original files?")
+        box.setIcon(QMessageBox.Icon.Question if self.s.trash_original else QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(f"<b>Replace {n} original file{'s' if n != 1 else ''}?</b>")
+        box.setInformativeText(
+            "Each video is rebuilt with the new subtitle tracks under the same name, in the same "
+            f"folder. After the new file passes its safety check, the original is {where}.")
+        yes = box.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        dont = None
+        if self.s.trash_original:  # never skip the warning when deleting permanently
+            dont = QCheckBox("Don't ask again")
+            box.setCheckBox(dont)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return False
+        if dont is not None and dont.isChecked():
+            self.s.confirm_replace = False
+            self.s.save()
+        return True
 
     def _qi(self, worker_index: int) -> int:
         """Map worker job index to queue index."""

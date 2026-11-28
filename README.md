@@ -64,12 +64,36 @@ folder you choose. Your settings and output folder are remembered between sessio
 |---|---|
 | MKV (default) | SRT subtitle tracks. Works with any audio/video codec and plays everywhere. |
 | MP4 | `mov_text` subtitle tracks, for Apple and TV devices. Fails clearly if the source codecs can't go into MP4. |
-| Also save .srt | Writes `<name>.subbed.<lang>.srt` next to the video. |
+| Also save .srt | Writes `<name>.<lang>.srt` next to the new video. |
 | Burn in | Draws the English (or only) track into the picture. Re-encodes the video with H.264 (CRF 18), so it is slower. The soft tracks are still added. |
 | Review | Opens the subtitle editor before embedding. Untick it to embed straight away. |
 | Device | **Auto** uses the GPU if Vulkan works and the CPU otherwise. **GPU** never falls back. **CPU** never uses the GPU. |
 
 ![Subtitle review editor](docs/screenshot-editor.png)
+
+### Replacing the original files (for Kodi / Jellyfin / Plex libraries)
+
+Tick **Replace the original files** (CLI: `--replace`) when the videos are already in a
+scraped library. The new video goes in the same folder with the **same name**, so
+`.nfo` files, artwork and library entries keep matching. There's no re-labelling or
+re-scraping.
+
+- **Safety check first:** the new file is fully written and checked (same duration
+  and the same video and audio streams) before the original is touched. If anything is
+  off, the original stays and the new file is saved as `<name>.subbed.<ext>`.
+- **Originals go to the Trash**, including the per-drive Trash on separate media
+  drives, so Dolphin can restore them. Untick *Move originals to the Trash*
+  (CLI: `--no-trash`) to delete them instead. You'll always be warned first.
+- **The format is kept:** MKV stays MKV, and MP4/M4V/MOV stay as they are. AVI and
+  WebM can't hold normal soft subtitles, so they become `.mkv` with the same name
+  (`.nfo` matching is by name, so it still works).
+- **The file date and permissions are copied** from the original, so the library
+  doesn't list the episode as newly added.
+- **Running it again replaces AutoSub's own earlier tracks** instead of duplicating
+  them. Other subtitle tracks already in the file are kept (in MP4, only text tracks
+  can be kept).
+- **Sidecar .srt files** are named `<name>.<lang>.srt` (e.g. `Show S01E01.en.srt`),
+  which Kodi, Jellyfin and Plex pick up automatically.
 
 ### About translation and large-v3-turbo
 

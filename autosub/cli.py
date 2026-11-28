@@ -36,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", "-f", choices=["mkv", "mp4"], default="mkv", help="output container (default: mkv)")
     p.add_argument("--output", "-o", type=Path, help="output file (single input only)")
     p.add_argument("--output-dir", type=Path, help="output folder (default: next to the input)")
+    p.add_argument("--replace", action="store_true",
+                   help="replace the original files (same name and folder, keeps .nfo/artwork matched); "
+                        "originals go to the Trash")
+    p.add_argument("--no-trash", action="store_true",
+                   help="with --replace: delete originals instead of moving them to the Trash")
     p.add_argument("--srt", action="store_true", help="also save separate .srt files")
     p.add_argument("--srt-only", action="store_true", help="only write .srt files, don't create a new video")
     p.add_argument("--burn", action="store_true", help="also burn subtitles into the picture (re-encodes video)")
@@ -217,6 +222,9 @@ def run_jobs(args) -> int:
     if args.language != "auto" and args.language not in LANGUAGES:
         print(f"error: unknown language code '{args.language}' (see --list-languages)", file=sys.stderr)
         return 2
+    if args.replace and (args.output or args.output_dir or args.srt_only):
+        print("error: --replace can't be combined with --output, --output-dir or --srt-only", file=sys.stderr)
+        return 2
     if args.output and len(args.input) > 1:
         print("error: --output only works with a single input; use --output-dir", file=sys.stderr)
         return 2
@@ -235,7 +243,8 @@ def run_jobs(args) -> int:
                           translate_model=trmodel, output_format=args.format,
                           output_dir=args.output_dir, output_path=args.output,
                           save_srt=args.srt, burn_in=args.burn, device=args.device,
-                          audio_track=args.audio_track, srt_only=args.srt_only)
+                          audio_track=args.audio_track, srt_only=args.srt_only,
+                          replace_original=args.replace, trash_original=not args.no_trash)
         rep = ConsoleReporter(args.quiet, args.verbose)
         try:
             res = Pipeline(opts, rep, cancel).run()
