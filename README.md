@@ -246,8 +246,8 @@ Files: settings are in `~/.config/autosub9000/settings.json`, models in
 Install the build dependencies on Fedora:
 
 ```bash
-sudo dnf install git cmake make gcc gcc-c++ patchelf curl xz tar file \
-                 vulkan-headers vulkan-loader-devel glslc
+sudo dnf install git cmake make gcc gcc-c++ patchelf curl xz tar file binutils \
+                 vulkan-headers vulkan-loader-devel glslc mesa-libEGL mesa-libGL
 ```
 
 Then build:

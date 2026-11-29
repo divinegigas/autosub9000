@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+- First published release. Same features as 1.2.0 (the 1.2.0 release build failed on
+  GitHub's build servers).
+
 ## 1.2.0
 - **Replace the original files** option for media libraries. Same name and folder, so
   `.nfo` files and artwork keep matching. The new file is checked before the original is

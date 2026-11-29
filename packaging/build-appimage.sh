@@ -151,7 +151,10 @@ tar xJf "$FF_TXZ" -C "$FFTMP" --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' '*/LICE
 install -m755 "$FFTMP"/*/bin/ffmpeg "$FFTMP"/*/bin/ffprobe "$APPDIR/usr/bin/"
 mkdir -p "$APPDIR/usr/share/licenses/ffmpeg"
 cp "$FFTMP"/*/LICENSE.txt "$APPDIR/usr/share/licenses/ffmpeg/" 2>/dev/null || true
-file "$APPDIR/usr/bin/ffmpeg" | grep -q 'statically linked\|static-pie' || echo "note: ffmpeg is not reported as static"
+# BtbN builds link every codec library statically; only glibc itself is dynamic.
+extra="$(readelf -d "$APPDIR/usr/bin/ffmpeg" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' \
+         | grep -vE '^(libc|libm|libdl|librt|libpthread|libmvec|libgcc_s|ld-linux-x86-64)\.so' || true)"
+[ -z "$extra" ] || echo "warning: ffmpeg needs non-system libraries: $extra"
 
 # ---------------------------------------------------------------- the app
 say "AutoSub9000 $VERSION"
