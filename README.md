@@ -115,8 +115,10 @@ On the command line: `--check-update` or `--update`.
 
 **Publishing a release** (maintainers): bump `__version__` in `autosub/__init__.py`,
 add a section to `CHANGELOG.md` (it becomes the release notes shown in the app), then
-`git tag vX.Y.Z && git push origin vX.Y.Z`. The *Release* GitHub Actions workflow builds
-the AppImage and publishes it with its `.sha256` file.
+either create a release on GitHub (Releases → *Draft a new release* → new tag `vX.Y.Z`
+→ *Publish*) or run `git tag vX.Y.Z && git push origin vX.Y.Z`. The *Release* GitHub
+Actions workflow builds the AppImage and attaches it with its `.sha256` file and the
+changelog notes (about 10 minutes).
 
 ### Models
 

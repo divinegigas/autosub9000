@@ -1,14 +1,23 @@
-# Builds the AppImage and publishes a GitHub Release when a version tag is pushed:
-#   git tag v1.1.0 && git push origin v1.1.0
+# Builds the AppImage and attaches it (with its .sha256) to a GitHub Release.
+# Start it either way:
+#   * GitHub website: Releases → Draft a new release → new tag "vX.Y.Z" → Publish
+#   * command line:   git tag vX.Y.Z && git push origin vX.Y.Z
 # The app's "Check for updates" reads these releases.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: write
+
+# A release made on the website fires both events; only build once per tag.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   appimage:
@@ -60,7 +69,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/AutoSub9000-$v-x86_64.AppImage" \
-            "dist/AutoSub9000-$v-x86_64.AppImage.sha256" \
-            --title "AutoSub9000 $v" --notes-file notes.md
+          files=("dist/AutoSub9000-$v-x86_64.AppImage" "dist/AutoSub9000-$v-x86_64.AppImage.sha256")
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Release was created on the website: attach the files and fill in the notes.
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "AutoSub9000 $v" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --title "AutoSub9000 $v" --notes-file notes.md
+          fi
