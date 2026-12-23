@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from ..core import models
+from ..core import models, textmt
 from ..core.errors import Cancelled, friendly
 from ..core.pipeline import JobOptions, Pipeline, Reporter
 from ..core.process import CancelToken
@@ -117,6 +117,10 @@ class DownloadWorker(QThread):
         self.names = names
         self._cancel = threading.Event()
 
+    @staticmethod
+    def _download(name, progress, cancel):
+        models.download(name, progress, cancel=cancel)
+
     def cancel(self):
         self._cancel.set()
 
@@ -125,8 +129,8 @@ class DownloadWorker(QThread):
             if self._cancel.is_set():
                 break
             try:
-                models.download(name, lambda d, t, ph, n=name: self.progress.emit(n, d, t, ph),
-                                cancel=self._cancel.is_set)
+                self._download(name, lambda d, t, ph, n=name: self.progress.emit(n, d, t, ph),
+                               self._cancel.is_set)
                 self.finished_one.emit(name, True, "", "")
             except Cancelled:
                 self.finished_one.emit(name, False, "Cancelled", "The partial download is kept and will resume.")
@@ -137,17 +141,26 @@ class DownloadWorker(QThread):
         self.allDone.emit()
 
 
+class PackDownloadWorker(DownloadWorker):
+    """Downloads translation packs (English → X); same signals as DownloadWorker."""
+
+    @staticmethod
+    def _download(code, progress, cancel):
+        textmt.download(code, progress, cancel=cancel)
+
+
 class ImportWorker(QThread):
     done = Signal(str, bool, str)
     progress = Signal(float)
 
-    def __init__(self, name: str, path: Path, parent=None):
+    def __init__(self, name: str, path: Path, parent=None, importer=None):
         super().__init__(parent)
         self.name, self.path = name, path
+        self.importer = importer or models.import_file
 
     def run(self):
         try:
-            models.import_file(self.name, self.path, self.progress.emit)
+            self.importer(self.name, self.path, self.progress.emit)
             self.done.emit(self.name, True, "")
         except Exception as e:  # noqa: BLE001
             self.done.emit(self.name, False, str(friendly(e)))

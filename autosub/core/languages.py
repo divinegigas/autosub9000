@@ -110,16 +110,32 @@ LANGUAGES: dict[str, tuple[str, str]] = {
 }
 
 
+# Languages that subtitles can be translated *into* (text translation packs)
+# but that Whisper can't hear. Kept apart so they never show up as a spoken
+# language.
+TEXT_ONLY: dict[str, tuple[str, str]] = {
+    "eo": ("Esperanto", "epo"),
+    "ga": ("Irish", "gle"),
+    "ky": ("Kyrgyz", "kir"),
+    "pt-BR": ("Portuguese (Brazil)", "por"),
+    "zh-Hant": ("Chinese (Traditional)", "chi"),
+}
+
+
+def _lookup(code: str) -> tuple[str, str] | None:
+    return LANGUAGES.get(code) or TEXT_ONLY.get(code)
+
+
 def name_of(code: str | None) -> str:
     if not code:
         return "Unknown"
-    return LANGUAGES.get(code, (code, "und"))[0]
+    return (_lookup(code) or (code, "und"))[0]
 
 
 def iso639_2(code: str | None) -> str:
     if not code:
         return "und"
-    return LANGUAGES.get(code, ("", "und"))[1]
+    return (_lookup(code) or ("", "und"))[1]
 
 
 def sorted_choices() -> list[tuple[str, str]]:

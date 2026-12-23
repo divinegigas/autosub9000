@@ -2,6 +2,7 @@
 # Build AutoSub9000-x86_64.AppImage – one self-contained file.
 #
 # Bundles: Python 3.12 (python-build-standalone), PySide6 (Qt 6, trimmed),
+#          ctranslate2 + sentencepiece (offline text translation, CPU),
 #          whisper.cpp with the Vulkan backend (compiled here),
 #          static ffmpeg + ffprobe (BtbN GPL build: includes libass + x264).
 # Not bundled: the GPU driver – the system's libvulkan.so.1 + Mesa RADV are used.
@@ -132,6 +133,26 @@ find "$APPDIR/usr/python" -name '__pycache__' -prune -exec rm -rf {} +
 rm -rf "$APPDIR/usr/python/lib/python3.12/"{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3} \
        "$APPDIR/usr/python/lib/"{libtcl*,libtk*,tcl*,tk*,itcl*,thread*} "$APPDIR/usr/python/include" \
        "$APPDIR/usr/python/share"
+# ---------------------------------------------------------------- translation engine
+# CTranslate2 + SentencePiece run the offline English → X translation packs
+# (autosub/core/textmt.py). Plain CPU wheels, no PyTorch. Pinned by hash.
+say "Translation engine (ctranslate2 + sentencepiece)"
+MTREQ="$BUILD/mt-requirements.txt"
+cat > "$MTREQ" <<'REQEOF'
+ctranslate2==4.9.4 --hash=sha256:8bd37fe8d5146685c38b3f09f9d01d4f061096383b3a9f44a7fb8a07d1c78d6c
+sentencepiece==0.2.3 --hash=sha256:cc3189b79c1ffda767f71b04238c27ac746f3b7abc263eab9a41c4cf46aee49e
+numpy==2.5.5 --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507
+pyyaml==6.0.5 --hash=sha256:16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426
+REQEOF
+MTWHEELS="$DL/wheels-mt"
+mkdir -p "$MTWHEELS"
+"$PY" -m pip download --quiet --only-binary=:all: --no-deps --require-hashes -r "$MTREQ" -d "$MTWHEELS"
+"$PY" -m pip install --quiet --no-index --no-compile --no-deps --require-hashes -r "$MTREQ" \
+    --find-links "$MTWHEELS"
+# numpy's tests and headers aren't needed at runtime.
+rm -rf "$SITE"/numpy/{tests,_core/tests,_core/include} 2>/dev/null || true
+"$PY" -I -c 'import ctranslate2, sentencepiece; print("ctranslate2", ctranslate2.__version__)'
+
 "$PY" -m pip uninstall --quiet -y pip setuptools 2>/dev/null || true
 
 # ---------------------------------------------------------------- whisper.cpp
@@ -193,7 +214,9 @@ say "Smoke test (inside AppDir)"
 QT_QPA_PLATFORM=offscreen "$PY" -I -c '
 import PySide6.QtWidgets, PySide6.QtMultimedia, PySide6.QtMultimediaWidgets, PySide6.QtSvg
 import autosub.gui.main_window, autosub.gui.editor
-print("Qt modules OK")'
+from autosub.core import textmt
+assert textmt.runtime_available(), "translation engine missing"
+print("Qt modules OK, translation engine OK")'
 
 # ---------------------------------------------------------------- appimage
 say "Packing AppImage"

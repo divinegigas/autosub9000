@@ -2,4 +2,4 @@
 
 APP_NAME = "AutoSub9000"
 APP_ID = "autosub9000"
-__version__ = "1.2.1"
+__version__ = "1.3.0"

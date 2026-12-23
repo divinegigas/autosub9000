@@ -34,8 +34,9 @@ def cache_dir() -> Path:
 
 @dataclass
 class Settings:
-    source_language: str = "auto"
-    translate: bool = False
+    source_language: str = "auto"   # From
+    target_language: str = ""       # To: "" = no translation, "en", "es", …
+    translate: bool = False         # pre-1.3 setting, migrated to target_language
     keep_original: bool = True
     transcribe_model: str = "large-v3-turbo"
     translate_model: str = "large-v3"
@@ -66,7 +67,11 @@ class Settings:
         except (OSError, ValueError):
             return cls()
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in raw.items() if k in known})
+        s = cls(**{k: v for k, v in raw.items() if k in known})
+        if "target_language" not in raw and s.translate:
+            s.target_language = "en"  # settings from 1.2 and older
+        s.translate = False
+        return s
 
     def save(self) -> None:
         p = self.path()

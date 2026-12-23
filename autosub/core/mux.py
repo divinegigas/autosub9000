@@ -3,8 +3,8 @@
 * Stream copy (-c copy): video and audio are never re-encoded...
 * ...unless burn-in is requested, which needs to re-encode the video (H.264).
 * MKV gets SRT (subrip) tracks; MP4 gets mov_text tracks.
-* Each new track gets an ISO 639-2 language tag and a title, and the English
-  track (or the first one) is marked default.
+* Each new track gets an ISO 639-2 language tag and a title, and the
+  translated track (else English, else the first one) is marked default.
 """
 
 from __future__ import annotations
@@ -123,7 +123,10 @@ def embed(info: MediaInfo, tracks: list[EmbedTrack], out_path: Path, *,
         if fmt == "mp4":
             cmd += ["-movflags", "+faststart"]
 
-    default_idx = next((i for i, t in enumerate(tracks) if t.track.language == "en"), 0)
+    # Default track: the translation (in the language the user asked for), else
+    # English, else the first one.
+    default_idx = next((i for i, t in enumerate(tracks) if t.track.translated),
+                       next((i for i, t in enumerate(tracks) if t.track.language == "en"), 0))
     for k in range(existing_subs):
         cmd += [f"-disposition:s:{k}", "0"]
     for i, t in enumerate(tracks):

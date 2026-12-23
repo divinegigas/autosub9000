@@ -15,7 +15,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -28,6 +30,7 @@ from .subtitles import Segment, clean
 _SEG_RE = re.compile(r"^\[(\d+):(\d+):(\d+)\.(\d+)\s*-->\s*(\d+):(\d+):(\d+)\.(\d+)\]\s*(.*)$")
 _PROGRESS_RE = re.compile(r"progress\s*=\s*(\d+)%")
 _LANG_RE = re.compile(r"auto-detected language:\s*([a-z]+)")
+_LANG_P_RE = re.compile(r"auto-detected language:\s*([a-z]+)\s*\(p\s*=\s*([0-9.]+)\)")
 _BACKEND_RE = re.compile(r"using (\S+) backend")
 _VKDEV_RE = re.compile(r"ggml_vulkan:\s*\d+\s*=\s*(.+?)(?:\s*\|.*)?$")
 
@@ -179,6 +182,116 @@ def _run_once(wav, opts, use_gpu, cancel, progress, on_segment, log, work_dir) -
         f.unlink(missing_ok=True)
     tmp.rmdir()
     return WhisperResult(clean(segments), lang, device, gpu_used)
+
+
+# ---------------------------------------------------------------- language detection
+#
+# whisper.cpp decides the language ONCE, from the first 30 seconds of the audio
+# it is given (whisper_full → whisper_lang_auto_detect at offset 0, even with
+# --offset-t). For TV episodes those 30 seconds are often a theme song, music
+# or sound effects, so the whole episode can end up decoded as the wrong
+# language. AutoSub9000 therefore samples a few 30-second windows spread over
+# the file, detects each one separately, and decides by vote.
+
+DETECT_WINDOW = 30.0
+
+
+@dataclass
+class LanguageGuess:
+    language: str            # winning whisper code
+    confidence: float        # winner's share of the summed probabilities, 0..1
+    samples: list[tuple[float, str, float]]  # (start seconds, language, probability)
+
+    @property
+    def unanimous(self) -> bool:
+        return len({lang for _, lang, _ in self.samples}) <= 1
+
+
+def sample_starts(duration: float, n: int = 3, window: float = DETECT_WINDOW) -> list[float]:
+    """Where to take the detection windows: spread over the middle of the file,
+    away from opening songs and end credits."""
+    if duration <= 2 * window:
+        return [0.0]
+    if duration < 4 * window:
+        return [round(max(0.0, duration / 2 - window / 2), 1)]
+    return [round(min(duration - window, duration * (i + 1) / (n + 1)), 1) for i in range(n)]
+
+
+def vote(samples: list[tuple[float, str, float]]) -> LanguageGuess | None:
+    scores: dict[str, float] = {}
+    for _, lang, p in samples:
+        scores[lang] = scores.get(lang, 0.0) + max(p, 0.01)
+    if not scores:
+        return None
+    best = max(scores, key=lambda k: scores[k])
+    return LanguageGuess(best, scores[best] / sum(scores.values()), samples)
+
+
+def _cut_wav(src: Path, dest: Path, start: float, length: float) -> Path:
+    with wave.open(str(src), "rb") as r:
+        rate = r.getframerate()
+        r.setpos(min(r.getnframes(), int(start * rate)))
+        frames = r.readframes(int(length * rate))
+        with wave.open(str(dest), "wb") as w:
+            w.setnchannels(r.getnchannels())
+            w.setsampwidth(r.getsampwidth())
+            w.setframerate(rate)
+            w.writeframes(frames)
+    return dest
+
+
+def detect_language(wav: Path, opts: WhisperOptions, duration: float, *,
+                    cancel: CancelToken | None = None,
+                    progress: Callable[[float], None] | None = None,
+                    log: Callable[[str], None] | None = None,
+                    work_dir: Path | None = None) -> LanguageGuess | None:
+    """Detect the spoken language from several windows of the audio."""
+    if not Path(opts.model_path).is_file():
+        raise AutoSubError("The selected Whisper model isn't installed.",
+                           "Open the Model Manager to download it.")
+    tmp = Path(tempfile.mkdtemp(prefix="detect-", dir=work_dir))
+    starts = sample_starts(duration)
+    samples: list[tuple[float, str, float]] = []
+    use_gpu = opts.device != "cpu"
+    try:
+        for k, start in enumerate(starts):
+            if cancel:
+                cancel.check()
+            clip = _cut_wav(wav, tmp / f"sample{k}.wav", start, DETECT_WINDOW)
+            found: list[tuple[str, float]] = []
+
+            def on_err(line: str):
+                if log:
+                    log(line)
+                m = _LANG_P_RE.search(line)
+                if m:
+                    found.append((m.group(1), float(m.group(2))))
+
+            def attempt(gpu: bool) -> int:
+                cmd = [binaries.find("whisper-cli"), "-m", str(opts.model_path), "-f", str(clip),
+                       "-l", "auto", "-dl", "-t", str(opts.threads or default_threads()),
+                       "-of", str(tmp / f"sample{k}")]
+                if not gpu:
+                    cmd.append("-ng")
+                code, _, _ = run(cmd, cancel=cancel, on_stderr=on_err, log=log, env=dict(os.environ))
+                return code
+
+            code = attempt(use_gpu)
+            if (code != 0 or not found) and use_gpu and opts.device != "gpu":
+                if log:
+                    log("!! language detection failed on the GPU – retrying on CPU")
+                use_gpu = False
+                code = attempt(False)
+            if found:
+                lang, p = found[-1]
+                samples.append((start, lang, p))
+                if log:
+                    log(f"--- language sample at {int(start // 60)}:{int(start % 60):02d}: {lang} (p = {p:.2f})")
+            if progress:
+                progress((k + 1) / len(starts))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return vote(samples)
 
 
 def probe_devices(log: Callable[[str], None] | None = None) -> dict:

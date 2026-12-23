@@ -13,8 +13,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from .. import config
-from ..core import models
-from ..core.languages import sorted_choices
+from ..core import models, textmt
+from ..core.languages import name_of, sorted_choices
 from ..core.media import VIDEO_EXTENSIONS
 from ..core.pipeline import JobOptions, translation_model_check
 from ..core.subtitles import format_ts
@@ -22,7 +22,7 @@ from . import theme
 from .notify import notify
 from .widgets import (DropZone, LogPanel, Segmented, StyleMeter, button, card, fmt_duration,
                       label, repolish, section)
-from .workers import JobWorker
+from .workers import JobWorker, PackDownloadWorker
 
 FINISH_LINES = ["Jackpot. Subtitles embedded.", "Smooth. Every line in place.",
                 "Stylish. Subtitles locked and loaded."]
@@ -233,7 +233,7 @@ class MainWindow(QMainWindow):
         v.addWidget(t)
         v.addSpacing(4)
 
-        v.addWidget(section("Spoken language"))
+        v.addWidget(section("Spoken language (from)"))
         self.lang = QComboBox()
         self.lang.addItem("Auto-detect", "auto")
         for code, name in sorted_choices():
@@ -249,25 +249,37 @@ class MainWindow(QMainWindow):
         v.addWidget(self.model_note)
         v.addSpacing(4)
 
-        self.translate = QCheckBox("Translate to English")
-        f = self.translate.font()
-        f.setWeight(f.Weight.DemiBold)
-        self.translate.setFont(f)
-        v.addWidget(self.translate)
+        v.addWidget(section("Subtitles in (to)"))
+        self.to = QComboBox()
+        self.to.setMaxVisibleItems(16)
+        v.addWidget(self.to)
         self.tr_box = QWidget()
         tb = QVBoxLayout(self.tr_box)
         tb.setContentsMargins(28, 0, 0, 0)
         tb.setSpacing(6)
         self.keep = QCheckBox("Keep the original-language track too")
         tb.addWidget(self.keep)
-        row = QHBoxLayout()
+        self.tr_model_row = QWidget()
+        row = QHBoxLayout(self.tr_model_row)
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(label("Translation model", "muted"))
         self.tr_model = QComboBox()
         row.addWidget(self.tr_model, 1)
-        tb.addLayout(row)
+        tb.addWidget(self.tr_model_row)
+        self.pack_row = QWidget()
+        pv = QVBoxLayout(self.pack_row)
+        pv.setContentsMargins(0, 2, 0, 2)
+        pv.setSpacing(6)
+        self.pack_note = label("", "muted", wrap=True)
+        pv.addWidget(self.pack_note)
+        self.pack_btn = button("Download", "accent")
+        self.pack_btn.clicked.connect(self._download_pack)
+        pv.addWidget(self.pack_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        tb.addWidget(self.pack_row)
         self.tr_warn = label("", "warning", wrap=True)
         tb.addWidget(self.tr_warn)
         v.addWidget(self.tr_box)
+        self._pack_worker: PackDownloadWorker | None = None
         v.addSpacing(6)
 
         v.addWidget(section("Output"))
@@ -338,9 +350,9 @@ class MainWindow(QMainWindow):
         self.go_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         v.addWidget(self.go_hint)
 
-        for w in (self.lang, self.model, self.tr_model):
+        for w in (self.lang, self.to, self.model, self.tr_model):
             w.currentIndexChanged.connect(self._changed)
-        for w in (self.translate, self.keep, self.save_srt, self.burn, self.review, self.replace, self.trash):
+        for w in (self.keep, self.save_srt, self.burn, self.review, self.replace, self.trash):
             w.toggled.connect(self._changed)
         self.fmt.changed.connect(self._changed)
         self.device.changed.connect(self._changed)
@@ -432,13 +444,30 @@ class MainWindow(QMainWindow):
         combo.setCurrentIndex(i if i >= 0 else 0)
         combo.blockSignals(False)
 
+    def _fill_to_combo(self, selected: str):
+        """'Same as spoken' + every language subtitles can be made in. Languages
+        that still need their translation pack are marked."""
+        combo = self.to
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Same as spoken (no translation)", "")
+        faint = QColor(theme.current().text_faint)
+        for code, name in textmt.target_choices():
+            ready = code == "en" or textmt.is_installed(code)
+            combo.addItem(name if ready else f"{name}   (download once)", code)
+            if not ready:
+                combo.setItemData(combo.count() - 1, faint, Qt.ItemDataRole.ForegroundRole)
+        i = combo.findData(selected)
+        combo.setCurrentIndex(i if i >= 0 else 0)
+        combo.blockSignals(False)
+
     def _load_settings(self):
         s = self.s
         i = self.lang.findData(s.source_language)
         self.lang.setCurrentIndex(max(0, i))
         self._fill_model_combo(self.model, s.transcribe_model, False)
         self._fill_model_combo(self.tr_model, s.translate_model, True)
-        self.translate.setChecked(s.translate)
+        self._fill_to_combo(s.target_language)
         self.keep.setChecked(s.keep_original)
         self.fmt.setValue(s.output_format)
         self.save_srt.setChecked(s.save_srt)
@@ -457,7 +486,8 @@ class MainWindow(QMainWindow):
         s.source_language = self.lang.currentData()
         s.transcribe_model = self.model.currentData()
         s.translate_model = self.tr_model.currentData()
-        s.translate = self.translate.isChecked()
+        s.target_language = self.to.currentData() or ""
+        s.translate = False
         s.keep_original = self.keep.isChecked()
         s.output_format = self.fmt.value()
         s.save_srt = self.save_srt.isChecked()
@@ -489,16 +519,25 @@ class MainWindow(QMainWindow):
 
     def _update_controls(self):
         running = self.worker is not None and self.worker.isRunning()
-        tr = self.translate.isChecked()
+        src = self.lang.currentData() or "auto"
+        target = self.to.currentData() or ""
+        tr = bool(target) and target != src
+        whisper_tr = tr and src != "en"   # Whisper's speech → English pass
+        pack = target if tr and target != "en" else ""
         self.tr_box.setVisible(tr)
+        self.tr_model_row.setVisible(whisper_tr)
         keep = self.keep.isChecked()
         tm = self.model.currentData()
         trm = self.tr_model.currentData()
+        if tr:
+            self.keep.setText(f"Keep the {name_of(src)} track too" if src != "auto"
+                              else "Keep the original-language track too")
 
-        # the transcription model is unused when translating without keeping the original
-        self.model.setEnabled(not running and not (tr and not keep))
+        # the transcription model is unused when Whisper translates and the original isn't kept
+        unused = whisper_tr and not keep and src != "auto"
+        self.model.setEnabled(not running and not unused)
         notes = []
-        if tr and not keep:
+        if unused:
             notes.append("Not used: translation only needs the translation model.")
         elif tm and not models.is_installed(tm):
             notes.append("Not installed – open Models to download it.")
@@ -507,11 +546,23 @@ class MainWindow(QMainWindow):
             notes.append(f"{info.speed} · {info.accuracy} accuracy · {info.size_mb:,} MB")
         self.model_note.setText(" ".join(notes))
 
-        warn = translation_model_check(trm) if tr else None
-        if tr and trm and not models.is_installed(trm):
+        warn = translation_model_check(trm) if whisper_tr else None
+        if whisper_tr and trm and not models.is_installed(trm):
             warn = (warn + "  " if warn else "") + f"{trm} isn't installed – open Models to download it."
+        pack_ready = not pack or textmt.is_installed(pack)
+        if pack and not textmt.runtime_available():
+            warn = (warn + "  " if warn else "") + ("This copy of AutoSub9000 can't translate into "
+                                                    "languages other than English.")
         self.tr_warn.setText(f"⚠  {warn}" if warn else "")
         self.tr_warn.setVisible(bool(warn))
+        downloading = self._pack_worker is not None and self._pack_worker.isRunning()
+        self.pack_row.setVisible(bool(pack) and (not pack_ready or downloading))
+        if pack and not pack_ready and not downloading:
+            via = "Whisper translates the speech to English, then " if src != "en" else ""
+            self.pack_note.setText(f"{via}an offline English → {name_of(pack)} pack does the rest. "
+                                   f"It's downloaded once (about 100 MB) and works offline after that.")
+            self.pack_btn.setText("Download")
+            self.pack_btn.setEnabled(not running)
 
         rep = self.replace.isChecked()
         self.rep_box.setVisible(rep)
@@ -530,20 +581,22 @@ class MainWindow(QMainWindow):
         elif n_wait == 0 and not running:
             problems.append("Everything in the queue is done – add more videos.")
         needed = []
-        if not tr or keep:
+        if not whisper_tr or keep:
             needed.append(tm)
-        if tr:
+        if whisper_tr:
             needed.append(trm)
         missing = [m for m in needed if m and not models.is_installed(m)]
         if missing:
             problems.append(f"Model not installed: {', '.join(missing)}.")
+        if pack and not pack_ready:
+            problems.append(f"Download the {name_of(pack)} translation pack first.")
         self.go.setEnabled(not running and not problems)
         if running:
             self.go_hint.setText("Working…")
         else:
             self.go_hint.setText(problems[0] if problems else
                                  f"{n_wait} video{'s' if n_wait != 1 else ''} ready")
-        for w in (self.lang, self.tr_model, self.translate, self.keep, self.fmt, self.out_btn,
+        for w in (self.lang, self.to, self.tr_model, self.keep, self.fmt, self.out_btn,
                   self.out_reset, self.save_srt, self.burn, self.review, self.device,
                   self.replace, self.trash,
                   self.q_remove, self.q_clear, self.models_btn, self.menu_btn):
@@ -632,7 +685,8 @@ class MainWindow(QMainWindow):
     # =========================================================== run
     def _options(self) -> JobOptions:
         s = self.s
-        return JobOptions(input=Path("."), source_language=s.source_language, translate=s.translate,
+        return JobOptions(input=Path("."), source_language=s.source_language,
+                          target_language=s.target_language,
                           keep_original=s.keep_original, transcribe_model=s.transcribe_model,
                           translate_model=s.translate_model, output_format=s.output_format,
                           output_dir=Path(s.output_dir) if s.output_dir else None,
@@ -894,8 +948,42 @@ class MainWindow(QMainWindow):
         self._loading = True
         self._fill_model_combo(self.model, self.s.transcribe_model, False)
         self._fill_model_combo(self.tr_model, self.s.translate_model, True)
+        self._fill_to_combo(self.s.target_language)
         self._loading = False
         self._update_controls()
+
+    # =========================================================== translation packs
+    def _download_pack(self):
+        code = self.to.currentData() or ""
+        if not code or code == "en" or (self._pack_worker and self._pack_worker.isRunning()):
+            return
+        name = name_of(code)
+        self.pack_btn.setEnabled(False)
+        self.pack_note.setText(f"Connecting… (English → {name})")
+        w = PackDownloadWorker([code], self)
+        self._pack_worker = w
+
+        def prog(_c, done, total, phase):
+            if phase == "download":
+                self.pack_note.setText(f"Downloading English → {name}… {done / 1e6:,.0f} / "
+                                       f"{total / 1e6:,.0f} MB ({done / max(1, total) * 100:.0f}%)")
+            elif phase == "verify":
+                self.pack_note.setText("Checking the download…")
+            else:
+                self.pack_note.setText("Installing…")
+
+        def done(_c, ok, msg, hint):
+            self._pack_worker = None
+            if ok:
+                self.log.append(f"installed translation pack English → {name}")
+            else:
+                self.log.append(f"!! translation pack download failed: {msg} {hint}")
+                QMessageBox.warning(self, "Translation pack", f"{msg}\n{hint}".strip())
+            self._models_changed()
+
+        w.progress.connect(prog)
+        w.finished_one.connect(done)
+        w.start()
 
     def maybe_first_run(self):
         if self.s.setup_done or models.installed():

@@ -3,6 +3,8 @@
 Examples:
   autosub9000 --input video.mkv
   autosub9000 --input video.mkv --translate --keep-original
+  autosub9000 --input episode.mp4 --from ja --to es       # Japanese audio, Spanish subtitles
+  autosub9000 --download-translation es
   autosub9000 --input a.mp4 b.mkv --translate --format mp4 --srt
   autosub9000 --list-models
   autosub9000 --download-model large-v3-turbo
@@ -17,9 +19,9 @@ import time
 from pathlib import Path
 
 from . import APP_NAME, __version__, config
-from .core import models
+from .core import models, textmt
 from .core.errors import AutoSubError, Cancelled, friendly
-from .core.languages import LANGUAGES
+from .core.languages import LANGUAGES, name_of
 from .core.pipeline import JobOptions, Pipeline, Reporter, translation_model_check
 from .core.process import CancelToken
 
@@ -27,8 +29,13 @@ from .core.process import CancelToken
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="autosub9000", description=f"{APP_NAME} – offline subtitles with whisper.cpp")
     p.add_argument("--input", "-i", nargs="+", type=Path, metavar="VIDEO", help="video file(s) to process, in order")
-    p.add_argument("--language", "-l", default="auto", help="source language code (default: auto-detect), e.g. ja, de")
-    p.add_argument("--translate", "-t", action="store_true", help="translate to English")
+    p.add_argument("--from", "--language", "-l", dest="language", default="auto", metavar="LANG",
+                   help="spoken language code (default: auto-detect), e.g. ja, de")
+    p.add_argument("--to", dest="to", default=None, metavar="LANG",
+                   help="make translated subtitles in this language, e.g. en, es, fr "
+                        "(English uses Whisper; other languages need a translation pack, "
+                        "see --list-translations)")
+    p.add_argument("--translate", "-t", action="store_true", help="translate to English (same as --to en)")
     p.add_argument("--keep-original", action=argparse.BooleanOptionalAction, default=True,
                    help="when translating, also keep the original-language track (default: on)")
     p.add_argument("--model", "-m", default=None, help=f"transcription model (default: {models.DEFAULT_TRANSCRIBE})")
@@ -50,7 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verbose", "-v", action="store_true", help="print the full ffmpeg/whisper log")
     p.add_argument("--list-models", action="store_true", help="list Whisper models and exit")
     p.add_argument("--download-model", nargs="+", metavar="NAME", help="download model(s) and exit")
-    p.add_argument("--list-languages", action="store_true", help="list language codes and exit")
+    p.add_argument("--list-languages", action="store_true", help="list spoken language codes and exit")
+    p.add_argument("--list-translations", action="store_true",
+                   help="list the languages subtitles can be translated into, and exit")
+    p.add_argument("--download-translation", nargs="+", metavar="LANG",
+                   help="download translation pack(s) (English → LANG) and exit")
+    p.add_argument("--import-translation", nargs=2, metavar=("LANG", "FILE"),
+                   help="install a translation pack from an .argosmodel file you already have, and exit")
     p.add_argument("--check-gpu", action="store_true", help="report Vulkan/GPU detection and exit")
     p.add_argument("--check-update", action="store_true", help="check GitHub for a newer version and exit")
     p.add_argument("--update", action="store_true", help="download and install the latest AppImage")
@@ -133,6 +146,44 @@ def cmd_download(names: list[str]) -> int:
         models.download(name, prog)
         sys.stderr.write("\n")
         print(f"{name}: installed and verified")
+    return 0
+
+
+def cmd_list_translations():
+    print(f"Translation packs folder: {textmt.packs_dir()}")
+    if not textmt.runtime_available():
+        print("note: the translation engine (ctranslate2) isn't available in this copy; "
+              "only English (Whisper) works.")
+    print(f"\n  {'code':<9}{'language':<24}{'installed':<10} how")
+    for code, name in textmt.target_choices():
+        if code == "en":
+            print(f"  {code:<9}{name:<24}{'built in':<10} Whisper translates speech straight to English")
+        else:
+            inst = "yes" if textmt.is_installed(code) else "-"
+            print(f"  {code:<9}{name:<24}{inst:<10} Whisper → English, then the English → {name} pack")
+
+
+def cmd_download_translation(codes: list[str]) -> int:
+    for code in codes:
+        if code == "en":
+            print("en: English is built in (Whisper) – nothing to download")
+            continue
+        pack = textmt.get(code)
+        if textmt.is_installed(code):
+            print(f"{code}: already installed")
+            continue
+        print(f"{code}: downloading English → {pack.name} from {pack.url}")
+        last = [0.0]
+
+        def prog(done, total, phase):
+            now = time.monotonic()
+            if now - last[0] > 0.3 or done >= total:
+                last[0] = now
+                sys.stderr.write(f"\r\033[K  {phase:<8} {done / max(1, total) * 100:5.1f}%  "
+                                 f"{done / 1e6:,.0f}/{total / 1e6:,.0f} MB")
+        textmt.download(code, prog)
+        sys.stderr.write("\n")
+        print(f"{code}: installed")
     return 0
 
 
@@ -222,13 +273,26 @@ def run_jobs(args) -> int:
     if args.language != "auto" and args.language not in LANGUAGES:
         print(f"error: unknown language code '{args.language}' (see --list-languages)", file=sys.stderr)
         return 2
+    target = args.to if args.to is not None else ("en" if args.translate else "")
+    if target and not textmt.is_target(target):
+        print(f"error: can't translate into '{target}' (see --list-translations)", file=sys.stderr)
+        return 2
+    if target not in ("", "en"):
+        if not textmt.runtime_available():
+            print("error: this copy of AutoSub9000 can't translate into languages other than English "
+                  "(the ctranslate2 engine is missing)", file=sys.stderr)
+            return 2
+        if not textmt.is_installed(target):
+            print(f"error: the English → {name_of(target)} translation pack isn't installed.\n"
+                  f"       Download it once with: --download-translation {target}", file=sys.stderr)
+            return 2
     if args.replace and (args.output or args.output_dir or args.srt_only):
         print("error: --replace can't be combined with --output, --output-dir or --srt-only", file=sys.stderr)
         return 2
     if args.output and len(args.input) > 1:
         print("error: --output only works with a single input; use --output-dir", file=sys.stderr)
         return 2
-    if args.translate:
+    if target and target != args.language and args.language != "en":
         warn = translation_model_check(trmodel)
         if warn and not args.quiet:
             print(f"warning: {warn}", file=sys.stderr)
@@ -238,7 +302,7 @@ def run_jobs(args) -> int:
     for n, path in enumerate(args.input, 1):
         if len(args.input) > 1 and not args.quiet:
             print(f"\n[{n}/{len(args.input)}] {path.name}", file=sys.stderr)
-        opts = JobOptions(input=path, source_language=args.language, translate=args.translate,
+        opts = JobOptions(input=path, source_language=args.language, target_language=target,
                           keep_original=args.keep_original, transcribe_model=tmodel,
                           translate_model=trmodel, output_format=args.format,
                           output_dir=args.output_dir, output_path=args.output,
@@ -283,6 +347,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.list_languages:
             for code, (name, iso) in sorted(LANGUAGES.items(), key=lambda x: x[1][0]):
                 print(f"  {code:<5}{iso:<5}{name}")
+            print("\nLanguages subtitles can be translated into: --list-translations")
+            return 0
+        if args.list_translations:
+            cmd_list_translations()
+            return 0
+        if args.download_translation:
+            return cmd_download_translation(args.download_translation)
+        if args.import_translation:
+            code, path = args.import_translation
+            dest = textmt.import_file(code, Path(path))
+            print(f"{code}: installed English → {name_of(code)} from {path} → {dest}")
             return 0
         if args.download_model:
             return cmd_download(args.download_model)

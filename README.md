@@ -5,15 +5,18 @@
 AutoSub9000 turns speech in your videos into subtitles with
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp). It runs on your GPU through
 Vulkan (AMD, Intel or NVIDIA) and falls back to the CPU automatically. It can translate
-to English, and it embeds the result as selectable subtitle tracks in a **new copy** of
-the video. Your original file is never touched.
+into English and about 50 other languages, and it embeds the result as selectable
+subtitle tracks in a **new copy** of the video. Your original file is never touched.
 
 ![AutoSub9000 – dark theme](docs/screenshot-dark.png)
 
 - Drag and drop `mkv`, `mp4`, `avi`, `mov`, `webm` or `m4v` files, one or a whole batch.
-- Spoken language is auto-detected, or you can choose it.
-- **Translate to English** with Whisper's translate task. You can keep the
-  original-language track too.
+- **From / To languages:** pick the spoken language (or auto-detect) and the language
+  you want subtitles in, e.g. Japanese → English or Japanese → Spanish. You can keep
+  the original-language track too.
+- Auto-detect listens to several parts of the file, not just the opening song.
+- English uses Whisper's own translation. Other languages go Whisper → English → an
+  offline translation pack (about 100 MB per language, downloaded once).
 - Soft subtitle tracks with proper language tags (`eng`, `jpn`, …) and titles such as
   *English (translated)* and *Japanese (original)*. English is the default track.
 - Video and audio are **stream-copied, never re-encoded**, unless you choose burn-in.
@@ -23,7 +26,8 @@ the video. Your original file is never touched.
 - Progress is shown with stages, a percentage, elapsed time and ETA, a live preview of
   lines as they are produced, and a **style rank** that climbs from D to SSS.
 - The CLI uses the same core as the GUI.
-- Internet is only used when *you* download a model or click *Check for updates*.
+- Internet is only used when *you* download a model or translation pack, or click
+  *Check for updates*.
   Nothing checks automatically, and there is no telemetry and no web fonts.
 
 ---
@@ -51,10 +55,12 @@ models."*
 ### Using it
 
 1. Drop videos on the big drop zone, or click it to browse.
-2. Choose the spoken language (or leave it on auto-detect), the model and the output
-   format.
-3. Tick **Translate to English** if you need it, and **Keep the original-language
-   track too** if you want both tracks.
+2. **Spoken language (from):** choose it, or leave it on Auto-detect. Choosing it is
+   the surest option for shows with a long opening song.
+3. **Subtitles in (to):** *Same as spoken* gives subtitles in the spoken language.
+   Pick English or any other language to translate. Languages marked *(download once)*
+   need their translation pack: press **Download** under the list (or use the Model
+   Manager). Tick **Keep the … track too** if you want both tracks.
 4. Press **GENERATE SUBTITLES**.
 
 The result is saved as `<name>.subbed.mkv` next to the original, or in the output
@@ -94,6 +100,29 @@ re-scraping.
   can be kept).
 - **Sidecar .srt files** are named `<name>.<lang>.srt` (e.g. `Show S01E01.en.srt`),
   which Kodi, Jellyfin and Plex pick up automatically.
+
+### Translating into languages other than English
+
+Whisper can only translate speech into English. For any other language AutoSub9000
+works in two steps, both offline:
+
+1. Whisper turns the speech into English subtitles (the translation model, normally
+   large-v3). If the audio is already English, it simply transcribes it.
+2. An **Argos Translate** language pack translates those English lines into your
+   language, keeping the timings. This runs on the CPU and takes seconds per episode.
+
+Packs come from the official Argos Translate index and are stored in
+`~/.local/share/autosub9000/translation`. Each is roughly 60–150 MB. They are downloaded
+only when you press **Download** (or run `--download-translation`). If you already have
+an `.argosmodel` file, use **Import file…** in the Model Manager or
+`--import-translation es file.argosmodel`. Every pack is checked before it is installed:
+it must be an English → that-language pack, and nothing in it may point outside its own
+folder.
+
+Quality: going through English loses a little nuance compared with a human translation,
+and the packs are small models, so names and slang can come out oddly. Use **Review and
+edit before embedding** for anything important. The translated track is the default
+track, and the one burned in when you choose burn-in.
 
 ### About translation and large-v3-turbo
 
@@ -143,6 +172,9 @@ AutoSub9000 runs in CLI mode; with no flags it starts the GUI.
 ```bash
 ./AutoSub9000-x86_64.AppImage --input video.mkv
 ./AutoSub9000-x86_64.AppImage --input video.mkv --translate            # English + original
+./AutoSub9000-x86_64.AppImage --input ep01.mp4 --from ja --to es        # Japanese audio, Spanish + Japanese
+./AutoSub9000-x86_64.AppImage --list-translations                       # languages you can translate into
+./AutoSub9000-x86_64.AppImage --download-translation es fr              # get packs once
 ./AutoSub9000-x86_64.AppImage --input video.mkv --translate --no-keep-original
 ./AutoSub9000-x86_64.AppImage --input *.mp4 --format mp4 --srt --output-dir ~/Subbed
 ./AutoSub9000-x86_64.AppImage --input talk.mov --language de --model medium --burn
@@ -229,7 +261,12 @@ Files processed by version 1.0.0 should be run again.
 - **"No speech was found"**: the file may have several audio tracks. Try
   `--audio-track 1`, or a larger model.
 - **"This video's codec can't go into an MP4 file"**: choose MKV.
-- **Wrong language detected**: set the spoken language manually.
+- **Wrong language detected, or almost no subtitles**: set the spoken language instead of
+  Auto-detect. Auto-detect now samples three 30-second parts from the middle of the
+  file (whisper.cpp on its own only listens to the first 30 seconds, which on TV shows
+  is often the theme song). If a long file still produces only a line or two, the app
+  warns you. The log lists every audio track with its language, so you can check that
+  the right one is used (`--audio-track N`).
 - **Out of memory**: use a smaller model, or set Device to CPU.
 - For everything else, open the **Log** panel at the bottom of the window (or use
   `--verbose` in the CLI). It shows every ffmpeg and whisper.cpp command and its output.
@@ -261,7 +298,9 @@ The script:
 
 1. Downloads a pinned **python-build-standalone** CPython 3.12.
 2. Installs **PySide6 6.10.1** and trims it: no QML/Quick, no designer tools, and from
-   the Addons package only QtMultimedia (for the editor's video preview).
+   the Addons package only QtMultimedia (for the editor's video preview). Then installs
+   **ctranslate2** and **sentencepiece** (with numpy and PyYAML) for offline text
+   translation, pinned by hash.
 3. Clones **whisper.cpp v1.8.2** (checked against a pinned commit) and builds
    `whisper-cli` with `GGML_VULKAN=ON`. Backends are built as loadable modules
    (`GGML_BACKEND_DL`), so the Vulkan backend is skipped cleanly on machines without
@@ -283,7 +322,7 @@ distribution you want to support.
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install PySide6-Essentials==6.10.1 PySide6-Addons==6.10.1 pytest
+pip install PySide6-Essentials==6.10.1 PySide6-Addons==6.10.1 ctranslate2 sentencepiece pytest
 packaging/build-whisper.sh                 # builds whisper-cli into vendor/bin
 sudo dnf install ffmpeg-free               # or any ffmpeg/ffprobe on PATH
 python -m autosub                          # GUI
@@ -304,6 +343,7 @@ autosub/
     mux.py          ffmpeg stream-copy muxing, tags, default track, burn-in
     subtitles.py    segment model, SRT I/O, merge/split
     models.py       model catalogue, resumable checksum-verified downloads
+    textmt.py       offline English → X translation packs (CTranslate2 + SentencePiece)
     languages.py    Whisper language ↔ ISO 639-2 table
     process.py      cancellable subprocess runner
   gui/              PySide6: main window, editor, model manager, setup wizard,
@@ -319,4 +359,12 @@ The bundled fonts are under the SIL Open Font License (see `assets/fonts/OFL-*.t
 whisper.cpp is MIT-licensed. The bundled ffmpeg build is **GPL**, so if you
 redistribute the AppImage, the GPL applies to that component (its license is included
 in the AppImage under `usr/share/licenses/ffmpeg`). Whisper models are MIT-licensed by
-OpenAI.
+OpenAI. CTranslate2 and SentencePiece are MIT/Apache-licensed. Argos Translate packs are
+downloaded separately; each pack's `README.md` (kept in its folder) describes where its
+model comes from and its license.
+
+**Pinning translation packs** (maintainers): the Argos index publishes no checksums, so
+packs are checked by structure and their SHA-256 is recorded on first install. Run
+`python3 packaging/pin-translation-packs.py` on a machine with internet and paste the
+printed lines into `CATALOGUE` in `autosub/core/textmt.py` to have every download
+verified against a fixed hash.

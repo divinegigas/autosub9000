@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import config
-from . import models
+from . import models, textmt
 from .errors import AutoSubError
 from .languages import name_of
 from .media import MediaInfo, extract_audio, probe
@@ -21,12 +21,14 @@ from .process import CancelToken
 from .replace import replace_plan, swap_in, temp_path_for, verify
 from .errors import Cancelled
 from .subtitles import Segment, SubtitleTrack, clean, collapse_loops, find_loops, format_ts, write_srt
-from .transcribe import WhisperOptions, run_whisper
+from .transcribe import WhisperOptions, detect_language, run_whisper
 
 STAGES = {
     "extract": "Extracting audio",
+    "detect": "Detecting language",
     "transcribe": "Transcribing",
     "translate": "Translating",
+    "textmt": "Translating text",
     "repair": "Fixing repeated lines",
     "review": "Reviewing",
     "embed": "Embedding",
@@ -37,8 +39,12 @@ STAGES = {
 @dataclass
 class JobOptions:
     input: Path
-    source_language: str = "auto"
-    translate: bool = False
+    source_language: str = "auto"   # "From": spoken language, or "auto"
+    # "To": language of the translated subtitles. "" = no translation (original
+    # language only), "en" = Whisper's own translation, anything else = Whisper
+    # to English, then an offline text translation pack (core/textmt.py).
+    target_language: str = ""
+    translate: bool = False  # old switch = target_language "en"; kept for compatibility
     keep_original: bool = True
     transcribe_model: str = models.DEFAULT_TRANSCRIBE
     translate_model: str = models.DEFAULT_TRANSLATE
@@ -52,6 +58,10 @@ class JobOptions:
     srt_only: bool = False  # skip embedding (CLI --srt-only)
     replace_original: bool = False  # put the result where the original was, same name
     trash_original: bool = True     # ...and move the original to the Trash (else delete)
+
+    @property
+    def target(self) -> str:
+        return self.target_language or ("en" if self.translate else "")
 
 
 @dataclass
@@ -111,8 +121,12 @@ class Pipeline:
         self._current: str = ""
 
     # ---------------------------------------------------------- progress helpers
-    def _plan(self, two_passes: bool, single_pass_key: str):
+    def _plan(self, two_passes: bool, single_pass_key: str, detect: bool = False, textmt: bool = False):
         w = {"extract": 4.0}
+        if detect:
+            w["detect"] = 5.0
+        if textmt:
+            w["textmt"] = 8.0
         if two_passes:
             w["transcribe"] = 45.0
             w["translate"] = 45.0
@@ -123,11 +137,11 @@ class Pipeline:
         total = sum(w.values())
         self._weights = {k: v / total for k, v in w.items()}
 
-    def _stage(self, key: str):
+    def _stage(self, key: str, label: str | None = None):
         if self._current in self._weights:
             self._done += self._weights[self._current]
         self._current = key
-        self.r.stage(key, STAGES[key])
+        self.r.stage(key, label or STAGES[key])
         self.r.progress(0.0, self._done)
 
     def _prog(self, f: float):
@@ -141,12 +155,32 @@ class Pipeline:
         warnings: list[str] = []
         log = self.r.log
         log(f"=== {o.input}")
+        src, target = o.source_language or "auto", o.target
+        if target == src:
+            target = ""
 
-        if not models.is_installed(o.transcribe_model) and not (o.translate and not o.keep_original):
+        if target and not textmt.is_target(target):
+            raise AutoSubError(f"Can't translate subtitles into “{name_of(target)}”.",
+                               "Pick another language under “Subtitles in”.")
+        if target not in ("", "en"):
+            pack = textmt.get(target)
+            if not textmt.is_installed(target):
+                raise AutoSubError(f"The English → {pack.name} translation pack isn't installed.",
+                                   "Download it in the Model Manager (Translation packs). It's needed "
+                                   "once; after that it works offline.")
+            if not textmt.runtime_available():
+                raise AutoSubError("This copy of AutoSub9000 can't translate into other languages.",
+                                   "The translation engine (ctranslate2) is missing from this build.")
+
+        # Whisper needs: a transcription pass unless we only want a Whisper
+        # translation, and a translation pass unless the audio is English.
+        need_tr = bool(target) and src != "en"
+        need_tx = (not target) or o.keep_original or src == "en"
+        if need_tx and not models.is_installed(o.transcribe_model):
             raise AutoSubError(f"The model “{o.transcribe_model}” isn't installed.",
                                "Download it in the Model Manager, or pick another model.")
         tr_model = o.translate_model
-        if o.translate:
+        if need_tr:
             tr_model, warn = resolve_translate_model(o.translate_model)
             if warn:
                 warnings.append(warn)
@@ -158,9 +192,15 @@ class Pipeline:
         info = probe(o.input, log=log)
         log(f"duration {info.duration:.1f}s, {len(info.audio_streams)} audio, "
             f"{len(info.subtitle_streams)} existing subtitle track(s)")
+        for k, a in enumerate(info.audio_streams):
+            tags = {key.lower(): v for key, v in (a.get("tags") or {}).items()}
+            log(f"  audio track {k}: {a.get('codec_name')} {a.get('channels', '?')}ch "
+                f"language={tags.get('language', '?')} {tags.get('title', '')}".rstrip()
+                + ("   <- used" if k == min(max(o.audio_track, 0), len(info.audio_streams) - 1) else ""))
 
-        two_passes = o.translate and o.keep_original
-        self._plan(two_passes, "translate" if o.translate else "transcribe")
+        two_passes = need_tr and need_tx
+        self._plan(two_passes, "translate" if need_tr and not need_tx else "transcribe",
+                   detect=src == "auto", textmt=target not in ("", "en"))
 
         cache = config.cache_dir()
         cache.mkdir(parents=True, exist_ok=True)
@@ -250,6 +290,59 @@ class Pipeline:
         self.r.stage(key, label)
         return clean(segments)
 
+    def _detect(self, wav: Path, info: MediaInfo, work: Path, warnings: list[str]) -> str:
+        """Pick the spoken language by sampling several parts of the file."""
+        o = self.o
+        model = o.transcribe_model if models.is_installed(o.transcribe_model) else o.translate_model
+        self._stage("detect")
+        opts = WhisperOptions(model_path=models.path_for(model), device=o.device)
+        try:
+            guess = detect_language(wav, opts, info.duration, cancel=self.cancel, progress=self._prog,
+                                    log=self.r.log, work_dir=work)
+        except Cancelled:
+            raise
+        except AutoSubError as e:
+            self.r.log(f"!! language detection failed: {e.message}")
+            guess = None
+        if guess is None:
+            self.r.log("--- couldn't detect the language up front; whisper will guess from the start")
+            return "auto"
+        self.r.log(f"--- spoken language: {guess.language} ({name_of(guess.language)}), "
+                   f"{guess.confidence * 100:.0f}% of the votes")
+        if not guess.unanimous:
+            others = sorted({name_of(lang) for _, lang, _ in guess.samples if lang != guess.language})
+            msg = (f"The spoken language sounded like {name_of(guess.language)} in most places "
+                   f"(also {', '.join(others)}). Using {name_of(guess.language)}; set the spoken "
+                   "language if that's wrong.")
+            warnings.append(msg)
+            self.r.warning(msg)
+        return guess.language
+
+    def _check_sparse(self, segments: list[Segment], duration: float, what: str, warnings: list[str]):
+        """Warn when a long file produced almost nothing – usually the wrong
+        language, the wrong audio track, or music Whisper skipped."""
+        if duration < 300 or len(segments) >= max(3, duration / 300):
+            return
+        n = len(segments)
+        msg = (f"Only {n} line{'s' if n != 1 else ''} of {what} in {duration / 60:.0f} minutes of audio. "
+               "If there's dialogue, set the spoken language instead of auto, check that the right "
+               "audio track is used, or try another model.")
+        warnings.append(msg)
+        self.r.warning(msg)
+
+    def _text_translate(self, english: list[Segment], target: str) -> list[Segment]:
+        name = name_of(target)
+        self._stage("textmt", f"Translating to {name}")
+        self.r.log(f"--- text translation: English → {name} ({textmt.get(target).filename})")
+        tr = textmt.TextTranslator(target)
+        texts = tr.translate([s.text for s in english], progress=self._prog,
+                             cancel=lambda: self.cancel.cancelled)
+        out = [Segment(s.start, s.end, t) for s, t in zip(english, texts)]
+        for seg in out:
+            if seg.text:
+                self.r.segment(name, seg)
+        return [s for s in out if s.text]
+
     def _run(self, info: MediaInfo, work: Path, tr_model: str, warnings: list[str], t0: float) -> JobResult:
         o = self.o
         self._stage("extract")
@@ -257,39 +350,59 @@ class Pipeline:
                             cancel=self.cancel, progress=self._prog, log=self.r.log)
         self.cancel.check()
 
+        lang = o.source_language or "auto"
+        if lang == "auto":
+            lang = self._detect(wav, info, work, warnings)
+            self.cancel.check()
+        target = o.target
+        if target == lang:
+            self.r.log(f"The audio is already in {name_of(lang)} – no translation needed.")
+            target = ""
+
         tracks: list[SubtitleTrack] = []
         device = "CPU"
-        lang = o.source_language or "auto"
+        original: SubtitleTrack | None = None
 
-        if not o.translate or o.keep_original:
+        need_tx = (not target) or o.keep_original or lang == "en"
+        if need_tx:
             self._stage("transcribe")
-            res = self._whisper(wav, o.transcribe_model, lang, False, "original", work)
+            model = o.transcribe_model if models.is_installed(o.transcribe_model) else tr_model
+            res = self._whisper(wav, model, lang, False, "original", work)
             device = res.device
             lang = res.language if lang == "auto" else lang
-            tracks.append(SubtitleTrack(lang, res.segments, translated=False))
+            original = SubtitleTrack(lang, res.segments, translated=False)
+            self._check_sparse(res.segments, info.duration, f"{name_of(lang)} speech", warnings)
             self.cancel.check()
+            if target == lang:  # detection happened inside whisper and matched the target
+                self.r.log(f"The audio is already in {name_of(lang)} – no translation needed.")
+                target = ""
 
-        if o.translate:
+        english: list[Segment] | None = None
+        if target:
             if lang == "en":
-                msg = "The audio is already in English – no translation needed."
-                self.r.log(msg)
-                if not tracks:  # translate-only mode: still need English subtitles
-                    self._stage("translate")
-                    res = self._whisper(wav, o.transcribe_model if models.is_installed(o.transcribe_model)
-                                        else tr_model, "en", False, "English", work)
-                    device = res.device
-                    tracks.append(SubtitleTrack("en", res.segments, translated=False))
+                english = original.segments if original else []
+                if target == "en":
+                    self.r.log("The audio is already in English – no translation needed.")
             else:
                 self._stage("translate")
                 res = self._whisper(wav, tr_model, lang, True, "English", work)
                 device = res.device
                 if lang == "auto":
                     lang = res.language
-                if not o.keep_original:
-                    # Remember what it was translated from, for the track title.
-                    self.r.log(f"translated from {name_of(lang)}")
-                tracks.insert(0, SubtitleTrack("en", res.segments, translated=True))
+                    if original is None:
+                        self.r.log(f"translated from {name_of(lang)}")
+                english = res.segments
+                self._check_sparse(english, info.duration, "English translation", warnings)
+                if target == "en":
+                    tracks.append(SubtitleTrack("en", english, translated=True))
             self.cancel.check()
+            if target != "en":
+                if english:
+                    tracks.append(SubtitleTrack(target, self._text_translate(english, target), translated=True))
+                self.cancel.check()
+
+        if original is not None and (o.keep_original or not target):
+            tracks.append(original)
 
         tracks = [t for t in tracks if t.segments]
         if not tracks:
@@ -316,7 +429,8 @@ class Pipeline:
                 embeds.append(EmbedTrack(t, p))
             burn = None
             if o.burn_in:
-                burn = next((e for e in embeds if e.track.language == "en"), embeds[0])
+                burn = next((e for e in embeds if e.track.translated), None) or \
+                    next((e for e in embeds if e.track.language == "en"), embeds[0])
             if o.replace_original:
                 fmt, final = replace_plan(o.input)
                 target = temp_path_for(final)

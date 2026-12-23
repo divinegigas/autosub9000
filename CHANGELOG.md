@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.3.0
+- **From and To languages.** Pick the spoken language and the language you want
+  subtitles in, for example Japanese → English or Japanese → Spanish. English still uses
+  Whisper's own translation. Other languages go through English and then an offline
+  translation pack (about 100 MB per language, downloaded once, then fully offline).
+  Packs can be downloaded or imported in the Model Manager, or with
+  `--download-translation` / `--import-translation`. CLI: `--from ja --to es`
+  (`--language` and `--translate` still work).
+- **Better language auto-detect.** whisper.cpp only listens to the first 30 seconds,
+  which on TV shows is often the theme song, so a whole episode could be decoded as the
+  wrong language and come out nearly empty. AutoSub9000 now samples three parts of the
+  file and decides by vote, then passes that language to every Whisper pass.
+- Warns when a long file produces almost no subtitles, and logs every audio track with
+  its language.
+- The translated track is now the default track and the one used for burn-in.
+
 ## 1.2.1
 - First published release. Same features as 1.2.0 (the 1.2.0 release build failed on
   GitHub's build servers).
